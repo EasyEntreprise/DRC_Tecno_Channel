@@ -3,6 +3,7 @@ import dash
 from dash import html, callback
 from dash import dcc, dash_table
 import pandas as pd
+import numpy as np
 from database.connectDB import engine, SessionLocal
 from datetime import datetime
 import plotly.express as px
@@ -12,6 +13,9 @@ from dash.dependencies import Input, Output
 from dash_iconify import DashIconify
 from plotly.subplots import make_subplots
 from pages.fonctionDef import create_metric_card, create_metric_card2, create_metric_card3, create_metric_card4
+from prophet import Prophet
+from prophet.diagnostics import cross_validation
+from prophet.utilities import regressor_coefficients
 
 #session = SessionLocal()
 
@@ -345,7 +349,29 @@ def layout():
                             dcc.Graph(id='scatter-price')
                         ]
                     )
-                )
+                ),
+
+                ## FORECASTING MODELE
+                dmc.Title("Forecast And Price Similator", order= 5, style={"marginBottom": 15}),
+                dmc.GridCol(
+                    span = 12,
+                    children= dmc.Paper(
+                        children= [
+                            dcc.Graph(id = 'price_similator')  
+                        ]
+                    )
+                ),
+
+                ## FORECASTING PURCHASE
+                dmc.Title("Forecast Purchase", order= 5, style={"marginBottom": 15}),
+                dmc.GridCol(
+                    span = 12,
+                    children= dmc.Paper(
+                        children= [
+                            dcc.Graph(id = 'prediction')  
+                        ]
+                    )
+                ), 
             ]
 
         ),
@@ -658,6 +684,10 @@ def maj_liste_deroulanteThree(debut, fin):
         Output('all_models_bar', 'figure'),
         Output('all_models_pie', 'figure'),
 
+        # Graphic prediction
+        Output('price_similator', 'figure'),
+        Output('prediction', 'figure'),
+
         # Tableua
         Output('mon-tableau', 'data')
     ],
@@ -669,7 +699,7 @@ def maj_liste_deroulanteThree(debut, fin):
         Input('multiselect-models', 'value'),
     ]    
 )
-def filtrer_et_analyser_donnees(debut, fin, produit, series, models):
+def filtrer_et_analyser_donnees(debut, fin, produit, series, models):   
     # 1. Sécurité : si une des deux dates est effacée par l'utilisateur
     if not debut or not fin:
         df_filtre = st_data_sp.copy()
@@ -879,8 +909,251 @@ def filtrer_et_analyser_donnees(debut, fin, produit, series, models):
     # On transforme simplement le dataframe filtré en dictionnaire 'records'
     donnees_tableau = df_filtre.to_dict("records")
 
+
+    ####################################################
+    # D. Prédiction et  Price Simulator
+    ####################################################
+
+    #########################
+    #########################
+    ## Price Similateur
+
+    # =====================================================
+    # 0. CONFIG : à adapter
+    # =====================================================
+    DATE_COL = "Date"             # date fine de l'achat
+    QTY_COL = "Purchased_Qty"     # quantité achetée
+    PRICE_COL = "Prices_usd"      # prix unitaire d'achat <- à adapter
+    FREQ = "W"                    # "W" = semaine
+    HORIZON = 8                   # nb de semaines à prévoir
+    SCENARIOS = {                 # variation de prix testée (en %)
+        "Prix -10%": -0.10,
+        "Prix actuel": 0.0,
+        "Prix +10%": +0.10,
+    }
+
+    # =====================================================
+    # 1. DONNÉES : quantité + prix moyen pondéré par semaine
+    # =====================================================
+
+    def prepare_series_with_price(df, date_col, qty_col, price_col, freq="W"):
+        s = df.copy()
+        s[date_col] = pd.to_datetime(s[date_col])
+        s["amount"] = s[qty_col] * s[price_col]
+
+        g = s.set_index(date_col).resample(freq).agg({qty_col: "sum", "amount": "sum"})
+
+        # Prix moyen pondéré par les quantités ; semaine sans achat -> on reprend le dernier prix connu
+        g["price"] = g["amount"] / g[qty_col].replace(0, np.nan)
+        g["price"] = g["price"].ffill().bfill()
+
+        out = g.reset_index().rename(columns={date_col: "ds", qty_col: "y"})[["ds", "y", "price"]]
+
+        # Retire la dernière période si elle n'est pas terminée
+        today = pd.Timestamp.today().normalize()
+        if out["ds"].iloc[-1] > today:
+            out = out.iloc[:-1]
+
+        out["y"] = out["y"].clip(lower=0)
+        return out
+
+    data_prix = prepare_series_with_price(df_all_model, DATE_COL, QTY_COL, PRICE_COL, FREQ)
+
+
+    # Le prix a-t-il assez varié pour qu'on puisse mesurer un effet ?
+    cv_price = data_prix["price"].std() / data_prix["price"].mean()
+    #print(f"Prix min/max : {data_prix['price'].min():.2f} / {data_prix['price'].max():.2f} "
+        #f"(variation relative : {cv_price:.1%})")
+    if cv_price < 0.03:
+        print("ATTENTION : le prix varie très peu, l'effet estimé sera peu fiable.")
+    print(f"Corrélation prix / quantité : {data_prix['y'].corr(data_prix['price']):.2f}")
+
+
+    # =====================================================
+    # 2. MODÈLE AVEC LE PRIX COMME RÉGRESSEUR
+    # =====================================================
+    model_prix = Prophet(
+        yearly_seasonality=False,
+        weekly_seasonality=False,
+        daily_seasonality=False,
+        changepoint_prior_scale=0.01,
+        interval_width=0.8,
+    )
+    model_prix.add_regressor("price", standardize=True)
+    model_prix.fit(data_prix)
+
+    # Effet estimé du prix : coef = variation de quantité hebdo pour +1 unité de prix
+    coefs = regressor_coefficients(model_prix)
+    #print("\nEffet estimé du prix :")
+    #print(coefs[["regressor", "coef_lower", "coef", "coef_upper"]].round(2).to_string(index=False))
+    #print("(si coef_lower et coef_upper ont le même signe, l'effet est plus net ; "
+        #"sinon l'effet est incertain)")
+
+    # Contrôle indépendant : élasticité simple (régression log-log)
+    mask = (data_prix["y"] > 0) & (data_prix["price"] > 0)
+    elasticity = np.polyfit(np.log(data_prix.loc[mask, "price"]), np.log(data_prix.loc[mask, "y"]), 1)[0]
+    #print(f"\nÉlasticité log-log approximative : {elasticity:.2f} "
+        #"(ex. -1.5 => +10% de prix ~ -15% de quantité)")
+
+
+    # =====================================================
+    # 3. SIMULATION DE SCÉNARIOS DE PRIX
+    # =====================================================
+    last_price = data_prix["price"].iloc[-1]   # ou data["price"].tail(4).mean() pour lisser
+    future_dates = model_prix.make_future_dataframe(periods=HORIZON, freq=FREQ)
+    n_hist = len(data_prix)
+
+    results = {}
+    for name, pct in SCENARIOS.items():
+        fut = future_dates.copy()
+        # historique : prix réels ; futur : prix du scénario
+        fut["price"] = list(data_prix["price"]) + [last_price * (1 + pct)] * (len(fut) - n_hist)
+        fc = model_prix.predict(fut)
+        for col in ["yhat", "yhat_lower", "yhat_upper"]:
+            fc[col] = fc[col].clip(lower=0)
+        results[name] = fc[fc["ds"] > data_prix["ds"].max()]
+
+    # Tableau de synthèse
+    base_total = results["Prix actuel"]["yhat"].sum()
+    rows = []
+    for name, pct in SCENARIOS.items():
+        total = results[name]["yhat"].sum()
+        rows.append({
+            "Scénario": name,
+            "Prix simulé": round(last_price * (1 + pct), 2),
+            f"Total prévu ({HORIZON} sem.)": round(total),
+            "Écart vs prix actuel": f"{(total / base_total - 1):+.1%}",
+        })
+    summary = pd.DataFrame(rows)
+    #print("\n", summary.to_string(index=False))
+
+    # =====================================================
+    # 4. GRAPHIQUE
+    # =====================================================
+    fig_prix = go.Figure()
+    fig_prix.add_trace(go.Scatter(x=data_prix["ds"], y=data_prix["y"], mode="lines+markers",
+                            name="Actual Purchases", line=dict(color="rgb(0, 204, 150)")))
+    colors = {"Prix -10%": "rgb(44, 160, 44)", "Prix actuel": "rgb(120, 120, 120)", "Prix +10%": "rgb(214, 39, 40)"}
+    for name, fc in results.items():
+        fig_prix.add_trace(go.Scatter(x=fc["ds"], y=fc["yhat"], mode="lines+markers",
+                                name=name, line=dict(color=colors.get(name))))
+    fig_prix.update_layout(
+        title="Price Simulator : impact du prix sur les achats",
+        xaxis_title="Weeks", yaxis_title="Purchased Quantity",
+        yaxis=dict(rangemode="tozero"),
+        template="plotly_white", height=350, width=1180,
+    )
+    
+    #fig_prix.show()
+
+    fig_prix.update_layout(
+        title= "Purchase Forecast by model and Price Similator", 
+        xaxis_title = "Weeks",
+        yaxis_title = "Purchased Quantity",
+        yaxis=dict(rangemode="tozero"),   # l'axe ne descend plus sous 0
+        template = "plotly_white",
+        height= 300,
+        width= 1180
+    ) 
+
+    #######################################
+    #######################################
+    # Prediction
+    #################
+    
+    # Regrouper les achats par mois
+    prediction = st_data_sp.groupby("Months")["Purchased_Qty"].sum().reset_index()
+    prediction = prediction.rename(columns={"Months":"ds", "Purchased_Qty":"y"})  # On renome la colonne "Months" en "ds" et celui de "Purchased_Qty" en "y". Car Prophet ne reconnait que ces noms
+    
+    # Creation du modèle Prophet (Modele)
+    purchases = Prophet(
+        yearly_seasonality = False, 
+        weekly_seasonality = False,
+        daily_seasonality  = False,
+        changepoint_prior_scale= 0.01, # Tendance rigide (defaut 0.05)
+        interval_width= 0.8
+    )
+    
+    # Entrainement du model
+    purchases.fit(prediction) # On entraine le modele sur nos donnees historiques
+    
+    # Creation des dates futures
+    future = purchases.make_future_dataframe(periods = 3, freq= "MS")
+    
+    # Prevision
+    forecast = purchases.predict(future)
+    
+    # Pas de valeurs négatives
+    for col in ["yhat", "yhat_lower", "yhat_upper"]:
+            forecast[col] = forecast[col].clip(lower=0)
+    
+    # Garder uniquement les previsions futures
+    future_forecast = forecast[forecast["ds"] > prediction["ds"].max()]
+    
+    ############
+    ## Graphique
+    ##################
+    
+    # 1. Figure par model
+    fig_predict = go.Figure()
+    
+    # Intervalle de confiance AVANT les lignes (il passe derrière) avec couleur explicite
+    fig_predict.add_trace(go.Scatter(
+        x=future_forecast["ds"], 
+        y=future_forecast["yhat_upper"],
+        mode="lines", 
+        line=dict(width=0), 
+        showlegend=False, 
+        hoverinfo="skip",
+        )
+    )
+    
+    fig_predict.add_trace(go.Scatter(
+        x=future_forecast["ds"], 
+        y=future_forecast["yhat_lower"],
+        mode="lines", 
+        line=dict(width=0), fill="tonexty",
+        fillcolor="rgba(214, 69, 65, 0.2)",   # <- sans fillcolor, l'intervalle peut rester invisible
+        name="Confidence Interval", 
+        hoverinfo="skip",
+        )
+    )
+    
+    # Achats historiques (Achats réels)
+    fig_predict.add_trace(go.Scatter(
+        x= prediction["ds"], 
+        y= prediction["y"], 
+        mode = "lines+markers", 
+        name= "Actual Purchases"
+        )
+    )
+    
+    # Prévision
+    fig_predict.add_trace(
+        go.Scatter(
+            x= future_forecast["ds"],
+            y = future_forecast["yhat"],
+            mode = "lines+markers",
+            name= "Forecast Purchases", 
+            line=dict(color="rgb(214, 69, 65)")
+        )
+    )
+    
+    
+    fig_predict.update_layout(
+        title= "Purchase Forecast", 
+        xaxis_title = "Months",
+        yaxis_title = "Purchased Quantity",
+        yaxis=dict(rangemode="tozero"),   # l'axe ne descend plus sous 0
+        template = "plotly_white",
+        height= 300,
+        width= 1180
+    ) 
+
+    ##########################################################
     # 4. Envoi simultané aux composants graphiques et métriques
-    return txt_achat, txt_invest, txt_bestWeek, txt_badWeek, static_mean, static_median, static_ecartType, maximum, minimum, fig_bar_channel, fig_pie_chan, fig_box_chan, fig_hist, fig_scatter, monthly_fig, weekly_fig, fig_bar_series, fig_pie_series, fig_bar_series_chan, model_line_fig, fig_bar_modelx_chan, model_weeks_fig, all_model_bar, all_model_pie, donnees_tableau
+    ################
+    return txt_achat, txt_invest, txt_bestWeek, txt_badWeek, static_mean, static_median, static_ecartType, maximum, minimum, fig_bar_channel, fig_pie_chan, fig_box_chan, fig_hist, fig_scatter, monthly_fig, weekly_fig, fig_bar_series, fig_pie_series, fig_bar_series_chan, model_line_fig, fig_bar_modelx_chan, model_weeks_fig, all_model_bar, all_model_pie, fig_prix, fig_predict, donnees_tableau
 
 
 

@@ -75,3 +75,6 @@ def verifier_connexion(username_saisi : str, password_saisi : str) :
         
 
 insertionData("Rodrigue", "Mayanza@3", "admin")
+insertionData("Jordy", "Massamba", "user")
+
+# python .\database\insert_user.py

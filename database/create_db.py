@@ -4,3 +4,5 @@ from connectDB import engine
 conn = engine.connect()
 
 print("Database file created successfully !")
+
+#python .\database\create_db.py

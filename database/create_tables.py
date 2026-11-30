@@ -108,3 +108,5 @@ with engine.connect() as conn:
     conn.commit()
 
 print("Tables created successfully !")
+
+#python .\database\create_tables.py

@@ -105,3 +105,5 @@ class SDTecnoFPData(Base):
 
 # Cette ligne remplace la "CREATE TABLE IF NOT EXISTS" pour toutes les tables difinies ci-dessus
 Base.metadata.create_all(engine)
+
+#python .\database\models.py
